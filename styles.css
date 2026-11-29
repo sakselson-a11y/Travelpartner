@@ -234,3 +234,5 @@ dialog::backdrop { background: rgba(10, 15, 25, .45); }
 .sync-dot.busy::before { background: var(--warn); }
 .sync-dot.err::before { background: var(--danger); }
 .topbar .right { display: flex; align-items: center; gap: .6rem; }
+
+.code-input { font-size: 1.5rem; letter-spacing: .4em; text-align: center; font-family: ui-monospace, Menlo, monospace; }

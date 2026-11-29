@@ -13,22 +13,22 @@ python3 -m http.server 8000   # öppna sedan http://localhost:8000
 Publicera gärna med **GitHub Pages** (Settings → Pages → Deploy from branch). Öppna sidan i mobilen och välj
 "Lägg till på hemskärmen", så fungerar den som en app, även offline.
 
-## Synk mellan telefonerna (Supabase)
+## Synk mellan telefonerna (Supabase, samma projekt som Hundappen)
 
-Resorna synkas i realtid mellan familjens telefoner via [Supabase](https://supabase.com). Gratisnivån räcker gott.
-Appen fungerar även offline. Ändringarna skickas när nätet är tillbaka.
+Resorna synkas i realtid via **samma Supabase-projekt som Hundappen**:
 
-1. **Skapa projekt:** logga in på supabase.com → *New project*. Välj region *Stockholm (eu-north-1)*.
-2. **Skapa tabellerna:** *SQL Editor* → *New query* → klistra in hela [`supabase/schema.sql`](supabase/schema.sql) → *Run*.
-3. **Inloggning:** *Authentication → Sign In / Providers → Email*. Stäng gärna av *Confirm email*, annars måste
-   varje nytt konto bekräftas via mejl. Om du låter det vara på: sätt *Authentication → URL Configuration → Site URL*
-   till adressen där appen ligger.
-4. **Nycklar:** *Project Settings → API Keys / Data API*. Kopiera **Project URL** och **anon/publishable key** till
-   [`config.js`](config.js). Nyckeln är publik av design, och datan skyddas av radnivåsäkerheten i schemat.
-   Du kan också fylla i dem direkt i appen under ⚙️.
-5. **I appen:** ⚙️ → *Skapa konto* → *Skapa familj*. Resorna på telefonen laddas upp.
-6. Tryck på **📨 Kopiera inbjudningslänk** och skicka den till de andra. När de öppnar länken och loggar in
-   (eget konto eller ett gemensamt) hamnar de i familjen. Lägg sedan appen på hemskärmen.
+- **Samma konton:** man loggar in med en sexsiffrig kod via mejl, precis som i Hundappen.
+- **Familjen är hushållet i Hundappen:** alla *fasta* medlemmar ser och ändrar resorna, så ingen behöver bjudas in
+  igen. Hundvakter med slutdatum har ingen åtkomst.
+- **Separata tabeller:** resdatan ligger i en egen tabell (`travel_items`). Hundappens tabeller påverkas inte.
+- **Offline:** appen fungerar utan nät, och ändringarna skickas när nätet är tillbaka.
+
+**Engångssteg:** öppna Hundappens Supabase-projekt → *SQL Editor* → *New query* → klistra in hela
+[`supabase/schema.sql`](supabase/schema.sql) → *Run*. Projektets adress och publika nyckel finns redan i
+[`config.js`](config.js).
+
+Logga sedan in under ⚙️ i appen med samma e-post som i Hundappen. Mejlet med koden har Hundappens rubrik,
+eftersom projektet delar mejlmall.
 
 **Så fungerar synken:** varje resa, bokning, hotell, väska och packsak är en egen rad i databasen. Två personer kan
 därför bocka av packlistan samtidigt utan att skriva över varandra. Ändrar två personer *samma* sak gäller den

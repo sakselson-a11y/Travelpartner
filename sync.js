@@ -4,6 +4,9 @@
  * ("member:sven", "trip:x1", "pack:y2" …) som var och en blir en rad i tabellen items.
  * Ändringar skickas per post, så två personer kan bocka av packlistan samtidigt.
  *
+ * Samma Supabase-projekt och konton som Hundappen. Familjen = hushållet i Hundappen
+ * (fasta medlemmar; hundvakter med slutdatum ser inte resorna).
+ *
  * - Offline först: allt sparas lokalt som vanligt och skickas när nätet finns.
  * - "snap" håller ett fingeravtryck av varje post som den senast synkades. Skiljer sig
  *   den lokala posten från snap har den ändrats här och ska skickas upp.
@@ -15,7 +18,6 @@
 const Sync = (() => {
   const META_KEY = 'travelpartner.sync';
   const CFG_KEY = 'travelpartner.cfg';
-  const CODE_KEY = 'travelpartner.pendingJoin';
   const CHILD = { bag: 'bags', booking: 'bookings', stop: 'stops', pack: 'packing', todo: 'todos' };
 
   let client = null;
@@ -164,15 +166,15 @@ const Sync = (() => {
       const flat = flatten(state);
       const ups = [];
       for (const r of flat.values()) {
-        if (meta.snap[r.key] !== r.sig) ups.push({ row: { family_id: family.id, id: r.key, kind: r.kind, trip_id: r.trip_id, data: r.data, deleted: false }, sig: r.sig });
+        if (meta.snap[r.key] !== r.sig) ups.push({ row: { household_id: family.id, id: r.key, kind: r.kind, trip_id: r.trip_id, data: r.data, deleted: false }, sig: r.sig });
       }
       for (const k of Object.keys(meta.snap)) {
-        if (!flat.has(k)) ups.push({ row: { family_id: family.id, id: k, kind: k.split(':')[0], trip_id: null, data: {}, deleted: true }, sig: null });
+        if (!flat.has(k)) ups.push({ row: { household_id: family.id, id: k, kind: k.split(':')[0], trip_id: null, data: {}, deleted: true }, sig: null });
       }
       if (ups.length) setStatus('busy');
       for (let i = 0; i < ups.length; i += 500) {
         const chunk = ups.slice(i, i + 500);
-        const { error } = await client.from('items').upsert(chunk.map((u) => u.row), { onConflict: 'family_id,id' });
+        const { error } = await client.from('travel_items').upsert(chunk.map((u) => u.row), { onConflict: 'household_id,id' });
         if (error) throw error;
         chunk.forEach((u) => { if (u.row.deleted) delete meta.snap[u.row.id]; else meta.snap[u.row.id] = u.sig; });
         saveMeta();
@@ -200,7 +202,7 @@ const Sync = (() => {
       const since = !first && meta.lastPull ? new Date(new Date(meta.lastPull).getTime() - 60e3).toISOString() : null;
       const rows = [];
       for (let from = 0; ; from += 1000) {
-        let q = client.from('items').select('id,kind,trip_id,data,deleted,updated_at').eq('family_id', family.id);
+        let q = client.from('travel_items').select('id,kind,trip_id,data,deleted,updated_at').eq('household_id', family.id);
         q = since ? q.gte('updated_at', since).order('updated_at') : q.order('created_at');
         const { data, error } = await q.order('id').range(from, from + 999);
         if (error) throw error;
@@ -231,8 +233,8 @@ const Sync = (() => {
     if (meta.familyId !== f.id) meta = { familyId: f.id, snap: {}, lastPull: null, synced: false };
     saveMeta();
     if (channel) client.removeChannel(channel);
-    channel = client.channel(`items-${f.id}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'items', filter: `family_id=eq.${f.id}` }, (p) => {
+    channel = client.channel(`travel-${f.id}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'travel_items', filter: `household_id=eq.${f.id}` }, (p) => {
         if (p.new?.id && meta.synced) applyRemote([p.new]);
       })
       .subscribe((st) => { if (st === 'SUBSCRIBED') pull(); });
@@ -247,7 +249,6 @@ const Sync = (() => {
   }
 
   async function init() {
-    handleInviteLink();
     const c = cfg();
     if (!c.url || !c.key) { setStatus('off'); return; }
     if (!window.supabase?.createClient) { setStatus('err', 'Supabase-biblioteket kunde inte laddas'); return; }
@@ -265,36 +266,19 @@ const Sync = (() => {
     refreshSettings();
   }
 
+  // Familjen = de hushåll i Hundappen där man är fast medlem.
+  let households = [];
+  let otpEmail = '';
+
   async function afterLogin() {
-    const code = localStorage.getItem(CODE_KEY);
-    if (code) {
-      const { error } = await client.rpc('join_family', { code });
-      if (error) toast(`Kunde inte gå med: ${error.message}`);
-      localStorage.removeItem(CODE_KEY);
-    }
-    const { data, error } = await client.from('family_members').select('joined_at, families(id,name,join_code)').eq('user_id', session.user.id).order('joined_at').limit(1);
+    const { data, error } = await client.from('household_members')
+      .select('household_id, joined_at, households(id,name)')
+      .eq('user_id', session.user.id).is('expires_at', null).order('joined_at');
     if (error) { setStatus('err', error.message); return; }
-    if (data?.[0]?.families) start(data[0].families);
+    households = (data || []).map((r) => r.households).filter(Boolean);
+    const chosen = households.find((h) => h.id === meta.familyId) || households[0];
+    if (chosen) start(chosen);
     else setStatus('off');
-  }
-
-  // Inbjudningslänk: #/join/<base64 av {u, k, c}>
-  function handleInviteLink() {
-    const m = location.hash.match(/^#\/join\/(.+)$/);
-    if (!m) return;
-    try {
-      const inv = JSON.parse(atob(decodeURIComponent(m[1]).replace(/-/g, '+').replace(/_/g, '/')));
-      if (inv.u && inv.k) localStorage.setItem(CFG_KEY, JSON.stringify({ url: inv.u, key: inv.k }));
-      if (inv.c) localStorage.setItem(CODE_KEY, inv.c);
-      setTimeout(() => toast('Inbjudan sparad – logga in eller skapa konto'), 300);
-    } catch { setTimeout(() => toast('Ogiltig inbjudningslänk'), 300); }
-    history.replaceState(null, '', '#/settings');
-  }
-
-  function inviteLink() {
-    const c = cfg();
-    const b64 = btoa(JSON.stringify({ u: c.url, k: c.key, c: family.join_code })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    return `${location.origin}${location.pathname}#/join/${b64}`;
   }
 
   // ---------- Status & UI ----------
@@ -322,40 +306,34 @@ const Sync = (() => {
 
   function settingsHtml() {
     const c = cfg();
-    const pending = localStorage.getItem(CODE_KEY);
     let body;
     if (!c.url || !c.key) {
-      body = `<p class="muted small" style="margin-top:0">Koppla appen till ett gratis Supabase-projekt så synkas resorna mellan allas telefoner. Se <strong>README</strong> för hur du skapar projektet. Har du fått en inbjudningslänk räcker det att öppna den.</p>
+      body = `<p class="muted small" style="margin-top:0">Fyll i Supabase-projektet (samma som Hundappen).</p>
         <label class="field"><span>Project URL</span><input id="sb-url" placeholder="https://xxxx.supabase.co" autocomplete="off"></label>
-        <label class="field"><span>Anon/publishable key</span><input id="sb-key" placeholder="eyJ… eller sb_publishable_…" autocomplete="off"></label>
+        <label class="field"><span>Publishable key</span><input id="sb-key" placeholder="sb_publishable_…" autocomplete="off"></label>
         <button class="btn primary" data-sync="savecfg">Spara</button>`;
     } else if (!client) {
-      body = `<div class="alert">${esc(message || 'Kunde inte starta synken.')}</div><button class="btn sm" data-sync="resetcfg">Ändra Supabase-inställningar</button>`;
+      body = `<div class="alert">${esc(message || 'Kunde inte starta synken.')}</div>${c.fromFile ? '' : '<button class="btn sm" data-sync="resetcfg">Ändra Supabase-inställningar</button>'}`;
+    } else if (!session && !otpEmail) {
+      body = `<p class="muted small" style="margin-top:0">Logga in med samma e-post som i Hundappen. Du får en kod via mejl, inget lösenord behövs.</p>
+        <label class="field"><span>E-post</span><input id="sb-email" type="email" autocomplete="email" inputmode="email"></label>
+        <button class="btn primary" data-sync="sendcode">Skicka kod</button>`;
     } else if (!session) {
-      body = `${pending ? '<div class="alert">Du har en inbjudan. Logga in eller skapa ett konto så går du med i familjen.</div>' : ''}
-        <p class="muted small" style="margin-top:0">Varje familjemedlem kan ha ett eget konto, eller så delar ni ett.</p>
-        <label class="field"><span>E-post</span><input id="sb-email" type="email" autocomplete="username"></label>
-        <label class="field"><span>Lösenord</span><input id="sb-pass" type="password" autocomplete="current-password" minlength="6"></label>
-        <div class="row"><button class="btn primary" data-sync="login">Logga in</button><button class="btn" data-sync="signup">Skapa konto</button></div>
-        ${c.fromFile ? '' : '<p style="margin-bottom:0"><button class="btn sm ghost" data-sync="resetcfg">Ändra Supabase-inställningar</button></p>'}`;
+      body = `<p class="muted small" style="margin-top:0">Vi har mejlat en kod till <strong>${esc(otpEmail)}</strong>. Mejlet kommer från Hundappen.</p>
+        <label class="field"><span>Kod</span><input id="sb-code" inputmode="numeric" autocomplete="one-time-code" maxlength="10" class="code-input"></label>
+        <div class="row"><button class="btn primary" data-sync="verify">Logga in</button><button class="btn ghost" data-sync="otpback">Annan e-post</button></div>`;
     } else if (!family) {
       body = `<p class="muted small" style="margin-top:0">Inloggad som ${esc(session.user.email)}.</p>
-        <h3>Ny familj</h3>
-        <p class="muted small">Resorna som finns på den här telefonen laddas upp.</p>
-        <div class="row"><input id="sb-fname" placeholder="Familjens namn" value="Familjen" style="flex:1"><button class="btn primary" data-sync="create">Skapa familj</button></div>
-        <h3 style="margin-top:1rem">…eller gå med i en befintlig</h3>
-        <div class="row"><input id="sb-code" placeholder="Kod, t.ex. 3F9A1C2B" autocapitalize="characters" style="flex:1"><button class="btn" data-sync="join">Gå med</button></div>
-        <p style="margin-bottom:0"><button class="btn sm ghost" data-sync="logout">Logga ut</button></p>`;
+        <div class="alert">Du är inte fast medlem i något hushåll i Hundappen. Resorna delas med hushållet, så be den som äger hushållet att bjuda in dig där. Hundvakter med slutdatum har inte åtkomst.</div>
+        <div class="row"><button class="btn" data-sync="sync">🔄 Försök igen</button><button class="btn ghost" data-sync="logout">Logga ut</button></div>`;
     } else {
-      body = `<p style="margin-top:0"><strong>${esc(family.name)}</strong> · <span id="sync-label">${statusLabel()}</span></p>
-        <p class="muted small">Inloggad som ${esc(session.user.email)}. Ändringar syns direkt på de andra telefonerna.</p>
-        <p class="small">Familjekod: <button class="code" data-sync="copycode">${esc(family.join_code)}</button></p>
+      body = `<p style="margin-top:0"><strong>🏠 ${esc(family.name)}</strong> · <span id="sync-label">${statusLabel()}</span></p>
+        <p class="muted small">Inloggad som ${esc(session.user.email)}. Alla fasta medlemmar i hushållet i Hundappen ser och ändrar resorna, och ändringar syns direkt på de andra telefonerna.</p>
+        ${households.length > 1 ? `<label class="field"><span>Hushåll</span><select data-sync-household>${households.map((h) => `<option value="${h.id}" ${h.id === family.id ? 'selected' : ''}>${esc(h.name)}</option>`).join('')}</select></label>` : ''}
         <div class="row">
-          <button class="btn primary" data-sync="invite">📨 Kopiera inbjudningslänk</button>
           <button class="btn" data-sync="sync">🔄 Synka nu</button>
           <button class="btn ghost" data-sync="logout">Logga ut</button>
-        </div>
-        <p class="muted small" style="margin-bottom:0">Skicka länken till Emma, Ester och Lykke. När de öppnar den och loggar in hamnar de i familjen. Lägg sedan appen på hemskärmen.</p>`;
+        </div>`;
     }
     return `<div class="card"><h2>🔄 Synk mellan telefoner</h2>${body}</div>`;
   }
@@ -378,39 +356,30 @@ const Sync = (() => {
           localStorage.removeItem(CFG_KEY);
           stop(); client = null; session = null;
           break;
-        case 'login':
-        case 'signup': {
-          const email = val('sb-email'), password = $('#sb-pass')?.value || '';
-          if (!email || password.length < 6) { toast('E-post och lösenord (minst 6 tecken)'); break; }
-          const res = act === 'login'
-            ? await client.auth.signInWithPassword({ email, password })
-            : await client.auth.signUp({ email, password });
-          if (res.error) { toast(res.error.message); break; }
-          session = res.data.session;
-          if (!session) { alert('Kontot är skapat. Bekräfta via mejlet du fått och logga sedan in här.'); break; }
+        case 'sendcode': {
+          const email = val('sb-email');
+          if (!/.+@.+\..+/.test(email)) { toast('Skriv in din e-post'); break; }
+          const { error } = await client.auth.signInWithOtp({ email, options: { shouldCreateUser: true, emailRedirectTo: location.origin + location.pathname } });
+          if (error) { toast(error.status === 429 ? 'För många försök – vänta en stund' : error.message); break; }
+          otpEmail = email;
+          break;
+        }
+        case 'verify': {
+          const token = val('sb-code').replace(/\s/g, '');
+          if (!token) { toast('Skriv in koden från mejlet'); break; }
+          const { data, error } = await client.auth.verifyOtp({ email: otpEmail, token, type: 'email' });
+          if (error) { toast('Fel eller för gammal kod'); break; }
+          session = data.session;
+          otpEmail = '';
           await afterLogin();
+          if (family) toast(`Inloggad – synkar med ${family.name}`);
           break;
         }
-        case 'create': {
-          const { data, error } = await client.rpc('create_family', { family_name: val('sb-fname') || 'Familjen' });
-          if (error) { toast(error.message); break; }
-          start(data);
-          toast('Familjen skapad – resorna laddas upp');
-          break;
-        }
-        case 'join': {
-          const { data, error } = await client.rpc('join_family', { code: val('sb-code') });
-          if (error) { toast(error.message); break; }
-          start(data);
-          toast(`Välkommen till ${data.name}!`);
-          break;
-        }
-        case 'invite': await copy(inviteLink()); break;
-        case 'copycode': await copy(family.join_code); break;
-        case 'sync': await pull(); break;
+        case 'otpback': otpEmail = ''; break;
+        case 'sync': if (family) await pull(); else if (session) await afterLogin(); break;
         case 'logout':
           await client.auth.signOut();
-          session = null; stop();
+          session = null; households = []; stop();
           toast('Utloggad – resorna finns kvar på telefonen');
           break;
       }
@@ -420,9 +389,30 @@ const Sync = (() => {
     }
   }
 
+  document.addEventListener('change', (e) => {
+    const sel = e.target.closest('[data-sync-household]');
+    if (!sel) return;
+    const h = households.find((x) => x.id === sel.value);
+    if (h && h.id !== family?.id && confirm(`Byta till ${h.name}? Resorna på telefonen ersätts med det hushållets resor.`)) {
+      // Rensa först så att resor från det förra hushållet inte laddas upp i det nya.
+      state = defaultState();
+      persist();
+      start(h);
+      refreshSettings();
+    }
+    else sel.value = family.id;
+  });
+
   document.addEventListener('click', (e) => {
     const b = e.target.closest('[data-sync]');
     if (b) { e.preventDefault(); onAction(b.dataset.sync, b); }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const map = { 'sb-email': 'sendcode', 'sb-code': 'verify' };
+    const act = map[e.target.id];
+    const btn = act && $(`[data-sync="${act}"]`);
+    if (btn) { e.preventDefault(); btn.click(); }
   });
   document.addEventListener('focusout', () => setTimeout(flushQueue, 50));
   window.addEventListener('hashchange', () => setTimeout(flushQueue, 50));

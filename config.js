@@ -1,7 +1,7 @@
-// Fyll i från Supabase: Project Settings → API (Project URL och "anon"/"publishable" key).
-// Nyckeln är publik av design – det är radnivåsäkerheten (RLS) i supabase/schema.sql som skyddar datan.
-// Går också att fylla i direkt i appen under ⚙️ Inställningar → Synk.
+// Samma Supabase-projekt som Hundappen (samma konton och samma hushåll).
+// Den publika nyckeln får synas i appen – det är radnivåsäkerheten (RLS) i supabase/schema.sql som skyddar datan.
+// Lägg ALDRIG in service_role/secret-nyckeln här.
 window.TRAVELPARTNER_CONFIG = {
-  supabaseUrl: '',
-  supabaseAnonKey: '',
+  supabaseUrl: 'https://glkphbxspzhwhdveiori.supabase.co',
+  supabaseAnonKey: 'sb_publishable_GptvfV4KAYWaOAgU4yXCKw_-wdNI57w',
 };
