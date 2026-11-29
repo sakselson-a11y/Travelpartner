@@ -15,11 +15,17 @@
 <body>
   <header class="topbar">
     <a href="#/" class="brand" aria-label="Till startsidan">🧳 Travelpartner</a>
-    <a href="#/settings" class="iconbtn" aria-label="Inställningar">⚙️</a>
+    <div class="right">
+      <a href="#/settings" id="syncstatus" class="sync-dot" hidden></a>
+      <a href="#/settings" class="iconbtn" aria-label="Inställningar">⚙️</a>
+    </div>
   </header>
   <main id="app" tabindex="-1"></main>
   <dialog id="dialog"></dialog>
   <div id="toast" role="status" aria-live="polite"></div>
+  <script src="vendor/supabase-2.118.0.js"></script>
+  <script src="config.js"></script>
+  <script src="sync.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

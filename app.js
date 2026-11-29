@@ -107,9 +107,16 @@ function load() {
   return defaultState();
 }
 
-function save() {
+// Spara lokalt (utan att synka) – används när ändringar kommer från molnet.
+function persist() {
   try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
   catch (e) { toast('Kunde inte spara – är lagringen full?'); console.error(e); }
+}
+
+// Spara lokalt och skicka ändringen till de andra telefonerna.
+function save() {
+  persist();
+  Sync.changed();
 }
 
 const member = (id) => state.members.find((m) => m.id === id);
@@ -149,38 +156,54 @@ function defaultBagFor(trip, ownerId) {
     if (own) return own.id;
     return null;
   }
-  const shared = trip.bags.find((b) => bagType(b.typeId)?.shared);
+  const shared = trip.bags.find((b) => !b.ownerId);
   return shared ? shared.id : null;
 }
 
-// Anpassa väsk-instanserna efter önskat antal per väsktyp, behåll befintliga väskor.
-function applyBagCounts(trip, counts) {
+// Väskor per ägare: spec = { [ownerId | SHARED]: { [typeId]: antal } }.
+// Befintliga väskor behålls (så packade saker ligger kvar), överskott tas bort.
+const SHARED = '_shared';
+
+function bagSpecFromTrip(trip) {
+  const spec = {};
+  for (const b of trip.bags) {
+    const k = b.ownerId || SHARED;
+    spec[k] = spec[k] || {};
+    spec[k][b.typeId] = (spec[k][b.typeId] || 0) + 1;
+  }
+  return spec;
+}
+
+function setBags(trip, spec) {
   const keep = [];
-  const removed = new Set();
-  for (const type of state.bagTypes) {
-    const existing = trip.bags.filter((b) => b.typeId === type.id);
-    const want = counts[type.id] || 0;
-    existing.slice(0, want).forEach((b) => keep.push(b));
-    existing.slice(want).forEach((b) => removed.add(b.id));
-    for (let i = existing.length; i < want; i++) {
-      keep.push({ id: uid(), typeId: type.id, name: type.name, ownerId: null });
+  const removed = new Set(trip.bags.map((b) => b.id));
+  const owners = [SHARED, ...trip.travelers];
+  for (const owner of owners) {
+    const ownerId = owner === SHARED ? null : owner;
+    for (const type of state.bagTypes) {
+      const want = spec[owner]?.[type.id] || 0;
+      const existing = trip.bags.filter((b) => (b.ownerId || null) === ownerId && b.typeId === type.id);
+      for (let i = 0; i < want; i++) {
+        const bag = existing[i] || { id: uid(), typeId: type.id, ownerId };
+        bag.name = want > 1 ? `${type.name} ${i + 1}` : type.name;
+        removed.delete(bag.id);
+        keep.push(bag);
+      }
     }
-  }
-  // väskor av typer som inte längre finns
-  trip.bags.filter((b) => !bagType(b.typeId)).forEach((b) => removed.add(b.id));
-  // numrera väskor av samma typ
-  for (const type of state.bagTypes) {
-    const same = keep.filter((b) => b.typeId === type.id);
-    same.forEach((b, i) => { b.name = same.length > 1 ? `${type.name} ${i + 1}` : type.name; });
-  }
-  // personliga väskor: ge dem en ägare om det finns lika många som resenärer
-  for (const type of state.bagTypes.filter((x) => !x.shared)) {
-    const same = keep.filter((b) => b.typeId === type.id);
-    const free = trip.travelers.filter((id) => !same.some((b) => b.ownerId === id));
-    same.filter((b) => !b.ownerId || !trip.travelers.includes(b.ownerId)).forEach((b) => { b.ownerId = free.shift() || null; });
   }
   trip.bags = keep;
   trip.packing.forEach((it) => { if (removed.has(it.bagId)) it.bagId = null; });
+}
+
+// Förval när man väljer färdsätt – går att ändra i nästa steg.
+function defaultBagSpec(mode, travelers) {
+  const has = (id) => !!bagType(id);
+  const spec = { [SHARED]: {} };
+  const shared = { flyg: ['stor'], bil: ['stor', 'kylvaska'], tag: [], blandat: ['stor'] }[mode] || [];
+  const personal = { flyg: 'polis', bil: null, tag: 'polis', blandat: 'polis' }[mode];
+  shared.filter(has).forEach((id) => { spec[SHARED][id] = 1; });
+  travelers.forEach((m) => { spec[m] = personal && has(personal) ? { [personal]: 1 } : {}; });
+  return spec;
 }
 
 // ---------- Väder (Open-Meteo) ----------
@@ -528,14 +551,35 @@ function render() {
   const app = $('#app');
   let html;
   if (view === 'trip' && getTrip(id)) {
-    if (tab === 'edit') html = viewTripForm(getTrip(id));
+    if (tab === 'edit') {
+      if (!draft || draft.tripId !== id) draft = draftFor(getTrip(id));
+      html = viewTripForm(getTrip(id));
+    }
     else html = viewTrip(getTrip(id), tab || 'oversikt');
-  } else if (view === 'new') html = viewTripForm(null);
+  } else if (view === 'new') {
+    if (!draft || draft.tripId) draft = draftFor(null);
+    html = viewTripForm(null);
+  }
   else if (view === 'settings') html = viewSettings();
   else html = viewHome();
+  // Bevara det man håller på att skriva om skärmen ritas om (t.ex. av synk).
+  const a = document.activeElement;
+  const keyOf = (el) => (el?.closest?.('#app') ? (el.matches('[data-notes]') ? '[data-notes]' : el.form?.dataset.form && el.name ? `form[data-form="${el.form.dataset.form}"] [name="${el.name}"]` : null) : null);
+  const k = keyOf(a);
+  const saved = k && { value: a.value, start: a.selectionStart, end: a.selectionEnd };
+  const scroll = window.scrollY;
   app.innerHTML = html;
   bind(app);
   hydrateWeather(app);
+  if (saved) {
+    const el = $(k, app);
+    if (el) {
+      el.value = saved.value;
+      el.focus({ preventScroll: true });
+      try { el.setSelectionRange(saved.start, saved.end); } catch { /* number-fält */ }
+      window.scrollTo(0, scroll);
+    }
+  }
 }
 
 function viewHome() {
@@ -557,45 +601,182 @@ function viewHome() {
     ${past.length ? `<h2 style="margin-top:1.5rem">Tidigare resor</h2>${past.map(card).join('')}` : ''}`;
 }
 
-function viewTripForm(trip) {
-  const t = trip || { name: '', destination: null, start: '', end: '', mode: 'flyg', travelers: state.members.map((m) => m.id), bags: [], notes: '' };
-  const counts = {};
-  state.bagTypes.forEach((b) => { counts[b.id] = t.bags.filter((x) => x.typeId === b.id).length; });
-  if (!trip) { counts.stor = 1; counts.polis = 2; }
-  const fields = tripFields(t);
-  return `
-    <h1>${trip ? 'Redigera resa' : 'Ny resa'}</h1>
-    <form id="tripform" class="card" novalidate>
-      ${fields.map(fieldHtml).join('')}
-      <div class="muted small" id="lenhint"></div>
-      <h3 style="margin-top:1rem">Väskor på resan</h3>
-      <p class="muted small" style="margin-top:0">Begränsa hur många väskor ni tar med. Packlistan fördelas sedan på just dessa väskor. Väsktyper ändrar du under ⚙️.</p>
-      <div>${state.bagTypes.map((b) => `
-        <div class="bagtype-row">
-          <span class="lbl">${b.icon} ${esc(b.name)} <span class="muted small">${b.shared ? 'gemensam' : 'personlig'}${b.note ? ` · ${esc(b.note)}` : ''}</span></span>
-          <span class="stepper" data-bag="${b.id}"><button type="button" data-d="-1" aria-label="Färre">−</button><output>${counts[b.id] || 0}</output><button type="button" data-d="1" aria-label="Fler">+</button></span>
-        </div>`).join('')}</div>
-      ${!trip ? `<label class="row" style="margin-top:1rem"><input type="checkbox" name="suggest" checked> Fyll packlistan med förslag (anpassas efter reslängd, väder och färdsätt)</label>` : ''}
-      <div class="actions">
-        ${trip ? '<button type="button" class="btn danger" data-act="deleteTrip">Ta bort resan</button>' : ''}
-        <span class="spacer"></span>
-        <a class="btn ghost" href="${trip ? `#/trip/${trip.id}` : '#/'}">Avbryt</a>
-        <button class="btn primary" type="submit">${trip ? 'Spara' : 'Skapa resa'}</button>
-      </div>
-    </form>`;
+// ---------- Guide: ny resa / ändra resa ----------
+let draft = null;
+
+function draftFor(trip) {
+  if (trip) {
+    return {
+      tripId: trip.id, step: 0, mode: trip.mode, travelers: [...trip.travelers], bags: bagSpecFromTrip(trip),
+      name: trip.name, destination: trip.destination, start: trip.start, end: trip.end, suggest: false,
+    };
+  }
+  return {
+    tripId: null, step: 1, mode: null, travelers: state.members.map((m) => m.id), bags: {},
+    name: '', destination: null, start: '', end: '', suggest: true,
+  };
 }
 
-function tripFields(t) {
-  return [
-    { name: 'name', label: 'Namn på resan', value: t.name, required: true, placeholder: 't.ex. Jul i Alperna' },
-    { name: 'destination', label: 'Resmål', type: 'place', value: t.destination },
-    { type: 'row', fields: [
-      { name: 'start', label: 'Avresa', type: 'date', value: t.start },
-      { name: 'end', label: 'Hemkomst', type: 'date', value: t.end },
-    ] },
-    { name: 'mode', label: 'Färdsätt', type: 'select', value: t.mode, options: Object.entries(MODES).map(([value, label]) => ({ value, label })) },
-    { name: 'travelers', label: 'Vilka reser?', type: 'checks', value: t.travelers, options: state.members.map((m) => ({ value: m.id, label: m.name })) },
-  ];
+function bagCount(spec) {
+  return Object.values(spec).reduce((s, o) => s + Object.values(o).reduce((a, b) => a + b, 0), 0);
+}
+
+function viewTripForm(trip) {
+  const d = draft;
+  const edit = !!trip;
+  const steps = ['Färdsätt', 'Väskor', 'Resmål & datum'];
+  const head = edit
+    ? '<h1>Ändra resa</h1>'
+    : `<h1>Ny resa</h1><div class="steps">${steps.map((s, i) => `<span class="${i + 1 === d.step ? 'on' : i + 1 < d.step ? 'done' : ''}">${i + 1}. ${s}</span>`).join('')}</div>`;
+  const show = (n) => edit || d.step === n;
+  return `${head}
+  <div id="wizard">
+    ${show(1) ? wizMode(d, edit) : ''}
+    ${show(2) ? wizBags(d, edit) : ''}
+    ${show(3) ? wizDetails(d, edit) : ''}
+    <div class="actions">
+      ${edit ? '<button type="button" class="btn danger" data-wiz="delete">Ta bort resan</button>' : ''}
+      ${!edit && d.step > 1 ? '<button type="button" class="btn ghost" data-wiz="back">← Tillbaka</button>' : ''}
+      <span class="spacer"></span>
+      <a class="btn ghost" href="${edit ? `#/trip/${trip.id}` : '#/'}">Avbryt</a>
+      ${!edit && d.step === 2 ? '<button type="button" class="btn primary" data-wiz="next">Nästa →</button>' : ''}
+      ${edit || d.step === 3 ? `<button type="button" class="btn primary" data-wiz="save">${edit ? 'Spara' : 'Skapa resa'}</button>` : ''}
+    </div>
+  </div>`;
+}
+
+function wizMode(d, edit) {
+  const big = [['bil', '🚗', 'Bil', 'Roadtrip, hotell längs vägen'], ['flyg', '✈️', 'Flyg', 'Handbagage och incheckat']];
+  const small = [['tag', '🚆 Tåg'], ['blandat', '🔀 Blandat']];
+  return `<div class="card">
+    <h2>${edit ? 'Färdsätt' : 'Hur reser ni?'}</h2>
+    <div class="modes">${big.map(([k, ico, l, sub]) => `
+      <button type="button" class="mode ${d.mode === k ? 'on' : ''}" data-wiz="mode" data-k="${k}">
+        <span class="ico">${ico}</span><strong>${l}</strong><span class="muted small">${sub}</span></button>`).join('')}
+    </div>
+    <div class="row" style="margin-top:.6rem"><span class="muted small">Annat:</span>${small.map(([k, l]) => `<button type="button" class="btn sm ${d.mode === k ? 'on' : ''}" data-wiz="mode" data-k="${k}">${l}</button>`).join('')}</div>
+  </div>`;
+}
+
+function wizBags(d, edit) {
+  const owners = [[SHARED, '👨‍👩‍👧‍👧 Gemensamt', null], ...d.travelers.map(member).filter(Boolean).map((m) => [m.id, m.name, m.color])];
+  const total = bagCount(d.bags);
+  const typeTotals = state.bagTypes.map((t) => [t, Object.values(d.bags).reduce((s, o) => s + (o[t.id] || 0), 0)]).filter(([, n]) => n);
+  return `<div class="card">
+    <h2>Vilka reser?</h2>
+    <div class="checks">${state.members.map((m) => `<label><input type="checkbox" data-wiz="traveler" value="${m.id}" ${d.travelers.includes(m.id) ? 'checked' : ''}> ${esc(m.name)}</label>`).join('')}</div>
+  </div>
+  <div class="card">
+    <div class="spread"><h2 style="margin:0">Väskor</h2><span class="badge">${total} st</span></div>
+    <p class="muted small">Lägg väskorna på respektive person, eller som gemensamma. Packlistan fördelas sedan på just dessa.
+    ${typeTotals.length ? `<br><strong>Totalt:</strong> ${typeTotals.map(([t, n]) => `${n} × ${esc(t.name.toLowerCase())}`).join(', ')}` : ''}</p>
+    <div class="owners">${owners.map(([key, label, color]) => {
+      const mine = d.bags[key] || {};
+      const rows = state.bagTypes.filter((t) => mine[t.id]);
+      const addable = state.bagTypes.filter((t) => !mine[t.id]);
+      return `<div class="owner">
+        <div class="owner-head">${color ? `<span class="dot" style="background:${color}"></span>` : ''}<strong>${esc(label)}</strong></div>
+        ${rows.map((t) => `<div class="bagtype-row"><span class="lbl">${t.icon} ${esc(t.name)}${t.note ? ` <span class="muted small">${esc(t.note)}</span>` : ''}</span>
+          <span class="stepper"><button type="button" data-wiz="bag" data-o="${key}" data-t="${t.id}" data-d="-1" aria-label="Färre">−</button><output>${mine[t.id]}</output><button type="button" data-wiz="bag" data-o="${key}" data-t="${t.id}" data-d="1" aria-label="Fler">+</button></span></div>`).join('')
+          || '<div class="muted small" style="padding:.3rem 0">Inga väskor</div>'}
+        ${addable.length ? `<select data-wiz="addbag" data-o="${key}" aria-label="Lägg till väska för ${esc(label)}"><option value="">＋ Lägg till väska…</option>${addable.map((t) => `<option value="${t.id}">${t.icon} ${esc(t.name)}</option>`).join('')}</select>` : ''}
+      </div>`;
+    }).join('')}</div>
+    <p class="muted small" style="margin-bottom:0">Saknas en väsktyp? Lägg till den under <a href="#/settings">⚙️ Inställningar</a>.</p>
+  </div>`;
+}
+
+function wizDetails(d, edit) {
+  const autoName = d.destination?.name ? `${d.destination.name}${d.start ? ` ${fmtDate(d.start, { month: 'short', year: 'numeric' })}` : ''}` : 't.ex. Jul i Alperna';
+  return `<form class="card" id="tripform" novalidate>
+    <h2>Resmål & datum</h2>
+    ${fieldHtml({ name: 'destination', label: d.mode === 'bil' ? 'Slutmål (hotellen längs vägen lägger du in sedan)' : 'Resmål', type: 'place', value: d.destination })}
+    <div class="grid2">
+      ${fieldHtml({ name: 'start', label: 'Avresa', type: 'date', value: d.start })}
+      ${fieldHtml({ name: 'end', label: 'Hemkomst', type: 'date', value: d.end })}
+    </div>
+    <div class="muted small" id="lenhint" style="margin:-.4rem 0 .6rem"></div>
+    ${fieldHtml({ name: 'name', label: 'Namn på resan', value: d.name, placeholder: autoName })}
+    ${!edit ? `<label class="row"><input type="checkbox" name="suggest" ${d.suggest ? 'checked' : ''}> Fyll packlistan med förslag (anpassas efter reslängd, väder och färdsätt)</label>` : ''}
+  </form>`;
+}
+
+// Läs in värden från steg 3 till utkastet (så de finns kvar om man går tillbaka).
+function captureDetails() {
+  const f = $('#tripform');
+  if (!f) return;
+  const v = collect(f, [{ name: 'destination', type: 'place' }, { name: 'start' }, { name: 'end' }, { name: 'name' }]);
+  Object.assign(draft, v);
+  if (f.elements.suggest) draft.suggest = f.elements.suggest.checked;
+}
+
+function bindTripForm(root) {
+  const f = $('#tripform', root);
+  if (!f) return;
+  wirePlaces(f);
+  const lenHint = () => {
+    const s = f.elements.start.value, e = f.elements.end.value;
+    $('#lenhint').textContent = s && e && e >= s ? `Reslängd: ${diffDays(s, e) + 1} dagar, ${diffDays(s, e)} nätter` : (s && e ? '⚠️ Hemkomst är före avresa' : '');
+  };
+  f.elements.start.addEventListener('change', () => { if (!f.elements.end.value || f.elements.end.value < f.elements.start.value) f.elements.end.value = f.elements.start.value; lenHint(); });
+  f.elements.end.addEventListener('change', lenHint);
+  f.addEventListener('submit', (e) => e.preventDefault());
+  lenHint();
+}
+
+function wizAction(el) {
+  const act = el.dataset.wiz;
+  const trip = draft.tripId ? getTrip(draft.tripId) : null;
+  captureDetails();
+  switch (act) {
+    case 'mode':
+      if (!trip && draft.mode !== el.dataset.k) draft.bags = defaultBagSpec(el.dataset.k, draft.travelers);
+      draft.mode = el.dataset.k;
+      if (!trip) draft.step = 2;
+      break;
+    case 'next': draft.step = Math.min(3, draft.step + 1); break;
+    case 'back': draft.step = Math.max(1, draft.step - 1); break;
+    case 'bag': {
+      const o = (draft.bags[el.dataset.o] = draft.bags[el.dataset.o] || {});
+      o[el.dataset.t] = Math.max(0, Math.min(9, (o[el.dataset.t] || 0) + Number(el.dataset.d)));
+      if (!o[el.dataset.t]) delete o[el.dataset.t];
+      break;
+    }
+    case 'addbag':
+      if (!el.value) return;
+      (draft.bags[el.dataset.o] = draft.bags[el.dataset.o] || {})[el.value] = 1;
+      break;
+    case 'traveler':
+      draft.travelers = state.members.map((m) => m.id).filter((id) => (id === el.value ? el.checked : draft.travelers.includes(id)));
+      if (!el.checked) delete draft.bags[el.value];
+      break;
+    case 'delete':
+      if (!confirm(`Ta bort "${trip.name}" med alla bokningar och packlistor?`)) return;
+      state.trips = state.trips.filter((x) => x.id !== trip.id);
+      save(); location.hash = '#/';
+      return;
+    case 'save': return saveDraft(trip);
+  }
+  render();
+}
+
+async function saveDraft(trip) {
+  const d = draft;
+  if (!d.mode) { toast('Välj färdsätt'); return; }
+  if (!d.travelers.length) { toast('Välj minst en resenär'); return; }
+  if (d.start && d.end && d.end < d.start) { toast('Hemkomst är före avresa'); return; }
+  const name = d.name || (d.destination?.name ? `${d.destination.name}${d.start ? ` ${fmtDate(d.start, { month: 'short', year: 'numeric' })}` : ''}` : 'Ny resa');
+  const t = trip || { id: uid(), bags: [], bookings: [], stops: [], packing: [], todos: [], notes: '', created: new Date().toISOString() };
+  Object.assign(t, { name, destination: d.destination, start: d.start, end: d.end, mode: d.mode, travelers: d.travelers });
+  setBags(t, d.bags);
+  if (!trip) {
+    t.todos = DEFAULT_TODOS(t).map((text) => ({ id: uid(), text, done: false }));
+    state.trips.push(t);
+  }
+  save();
+  draft = null;
+  location.hash = `#/trip/${t.id}/${d.suggest && !trip ? 'packning' : 'oversikt'}`;
+  if (d.suggest && !trip) await addSuggestions(t);
 }
 
 function viewTrip(t, tab) {
@@ -868,6 +1049,7 @@ function tabTodos(t) {
 function viewSettings() {
   return `
     <h1>Inställningar</h1>
+    ${Sync.settingsHtml()}
     <div class="card">
       <h2>Familjen</h2>
       <p class="muted small" style="margin-top:0">Passets giltighet används för att varna inför resor.</p>
@@ -886,8 +1068,8 @@ function viewSettings() {
       <button class="btn sm" data-act="addBagType" style="margin-top:.5rem">＋ Ny väsktyp</button>
     </div>
     <div class="card">
-      <h2>Dela & säkerhetskopiera</h2>
-      <p class="muted small" style="margin-top:0">All data ligger i den här webbläsaren. Exportera en fil och öppna den på en annan telefon för att dela resorna i familjen.</p>
+      <h2>Säkerhetskopiera</h2>
+      <p class="muted small" style="margin-top:0">Spara all data som en fil, eller läs in en tidigare kopia.</p>
       <div class="row">
         <button class="btn" data-act="export">⬇️ Exportera</button>
         <label class="btn">⬆️ Importera<input type="file" accept="application/json,.json" data-act="import" hidden></label>
@@ -988,8 +1170,7 @@ function currentTrip() {
 }
 
 function bind(root) {
-  const tripForm = $('#tripform', root);
-  if (tripForm) bindTripForm(tripForm);
+  bindTripForm(root);
 
   const notes = $('[data-notes]', root);
   if (notes) notes.addEventListener('input', () => { currentTrip().notes = notes.value; clearTimeout(notes._t); notes._t = setTimeout(save, 400); });
@@ -1011,55 +1192,10 @@ function bind(root) {
   }));
 }
 
-function bindTripForm(form) {
-  const [, , id] = location.hash.split('/');
-  const trip = getTrip(id);
-  const t0 = trip || { travelers: [], bags: [], destination: null };
-  const fields = tripFields(t0);
-  wirePlaces(form);
-
-  const lenHint = () => {
-    const s = form.elements.start.value, e = form.elements.end.value;
-    $('#lenhint').textContent = s && e && e >= s ? `Reslängd: ${diffDays(s, e) + 1} dagar, ${diffDays(s, e)} nätter` : (s && e ? 'Hemkomst är före avresa' : '');
-  };
-  form.elements.start.addEventListener('change', () => { if (!form.elements.end.value) form.elements.end.value = form.elements.start.value; lenHint(); });
-  form.elements.end.addEventListener('change', lenHint);
-  lenHint();
-
-  $$('.stepper', form).forEach((st) => $$('button', st).forEach((b) => b.addEventListener('click', () => {
-    const out = $('output', st);
-    out.textContent = Math.max(0, Math.min(12, Number(out.textContent) + Number(b.dataset.d)));
-  })));
-
-  $('[data-act=deleteTrip]', form)?.addEventListener('click', () => {
-    if (!confirm(`Ta bort "${trip.name}" med alla bokningar och packlistor?`)) return;
-    state.trips = state.trips.filter((x) => x.id !== trip.id);
-    save(); location.hash = '#/';
-  });
-
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const d = collect(form, fields);
-    if (!d.name) { form.elements.name.focus(); toast('Ge resan ett namn'); return; }
-    if (d.start && d.end && d.end < d.start) { toast('Hemkomst är före avresa'); return; }
-    if (!d.travelers.length) { toast('Välj minst en resenär'); return; }
-    const counts = {};
-    $$('.stepper', form).forEach((st) => { counts[st.dataset.bag] = Number($('output', st).textContent); });
-    const t = trip || { id: uid(), bags: [], bookings: [], stops: [], packing: [], todos: [], notes: '', created: new Date().toISOString() };
-    Object.assign(t, { name: d.name, destination: d.destination, start: d.start, end: d.end, mode: d.mode, travelers: d.travelers });
-    applyBagCounts(t, counts);
-    if (!trip) {
-      state.trips.push(t);
-      t.todos = DEFAULT_TODOS(t).map((text) => ({ id: uid(), text, done: false }));
-    }
-    save();
-    const suggest = form.elements.suggest?.checked;
-    location.hash = `#/trip/${t.id}/${suggest ? 'packning' : 'oversikt'}`;
-    if (suggest) await addSuggestions(t);
-  });
-}
 
 document.addEventListener('click', (e) => {
+  const w = e.target.closest('button[data-wiz]');
+  if (w) return wizAction(w);
   const el = e.target.closest('[data-act]');
   if (!el || el.tagName === 'SELECT' || el.type === 'checkbox' || el.type === 'file') return;
   const act = el.dataset.act, id = el.dataset.id, t = currentTrip();
@@ -1086,6 +1222,8 @@ document.addEventListener('click', (e) => {
 });
 
 document.addEventListener('change', (e) => {
+  const w = e.target.closest('select[data-wiz], input[data-wiz]');
+  if (w) return wizAction(w);
   const el = e.target.closest('[data-act]');
   if (!el) return;
   const act = el.dataset.act, id = el.dataset.id, t = currentTrip();
@@ -1119,8 +1257,13 @@ async function importFile(file) {
   } catch (err) { alert(`Kunde inte importera: ${err.message}`); }
 }
 
-window.addEventListener('hashchange', () => { render(); window.scrollTo(0, 0); });
+window.addEventListener('hashchange', (e) => {
+  // Ny guide varje gång man kommer till "Ny resa" från en annan sida.
+  if (location.hash === '#/new' && !String(e.oldURL).endsWith('#/new')) draft = null;
+  render(); window.scrollTo(0, 0);
+});
 render();
+Sync.init();
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
