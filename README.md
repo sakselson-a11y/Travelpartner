@@ -30,6 +30,30 @@ Resorna synkas i realtid via **samma Supabase-projekt som Hundappen**:
 Logga sedan in under ⚙️ i appen med samma e-post som i Hundappen. Mejlet med koden har Hundappens rubrik,
 eftersom projektet delar mejlmall.
 
+### Påminnelser (pushnotiser)
+
+| Notis | När |
+|---|---|
+| ✈️ Dags att checka in | 24 h före flyget |
+| 🚗 Dags att åka mot flygplatsen | 3 h före avgång (ändras per bokning) |
+| ⛴️ Färjan går om 3 timmar | 3 h före färjan (tåg kan också få påminnelse) |
+| 🏨 Utcheckning kl 11 | 2 h före utcheckningstiden på hotellet |
+| 🧳 Dags att packa | kl 18 två dagar före avresa, med status per person |
+
+Tiderna räknas i rätt tidszon. En bokning kan till exempel gälla Lissabon-tid, och hotellets tidszon hämtas från orten.
+Notiserna använder samma nycklar och schemaläggning som Hundappen, men egna tabeller och en egen funktion.
+
+**Engångssteg i Hundappens Supabase-projekt:**
+1. **SQL Editor:** kör hela [`supabase/reminders.sql`](supabase/reminders.sql).
+2. **Edge Functions:** välj *Deploy a new function* → *Via Editor*.
+   - Döp funktionen till exakt `travel-reminders`.
+   - Ersätt koden med [`supabase/functions/travel-reminders/index.ts`](supabase/functions/travel-reminders/index.ts).
+   - Tryck på *Deploy*.
+3. **Stäng av JWT-kontrollen:** öppna funktionen → *Details*. Stäng av *Verify JWT* / *Enforce JWT verification* och spara.
+   Det fungerar som Hundappens påminnelser: funktionen lämnar bara ut varje påminnelse en gång och bara i rätt tid.
+
+**I appen:** ⚙️ → *🔔 Slå på påminnelser* på varje telefon. På iPhone måste appen ligga på hemskärmen.
+
 **Så fungerar synken:** varje resa, bokning, hotell, väska och packsak är en egen rad i databasen. Två personer kan
 därför bocka av packlistan samtidigt utan att skriva över varandra. Ändrar två personer *samma* sak gäller den
 senaste ändringen.

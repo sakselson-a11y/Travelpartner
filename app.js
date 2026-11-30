@@ -232,6 +232,7 @@ async function geocode(q) {
     country: x.country || '',
     lat: x.latitude,
     lon: x.longitude,
+    timezone: x.timezone || '',
   }));
 }
 
@@ -843,7 +844,7 @@ function bookingHtml(t, b) {
     <div class="body">
       <div class="spread"><strong>${esc(b.title || type.label)}</strong>${b.code ? `<button class="code" data-act="copy" data-text="${esc(b.code)}" title="Kopiera bokningskod">${esc(b.code)}</button>` : ''}</div>
       ${route ? `<div>${esc(route)}</div>` : ''}
-      <div class="muted small">${esc(when)}${b.provider ? ` · ${esc(b.provider)}` : ''}${b.seats ? ` · Plats: ${esc(b.seats)}` : ''}</div>
+      <div class="muted small">${esc(when)}${b.tz && b.tz !== HOME_TZ ? ` (${esc(tzCity(b.tz))}-tid)` : ''}${b.provider ? ` · ${esc(b.provider)}` : ''}${b.seats ? ` · Plats: ${esc(b.seats)}` : ''}${['flyg', 'farja', 'tag'].includes(b.type) && remindOf(b) ? ` · 🔔 ${fmtRemind(remindOf(b))} före` : ''}</div>
       ${b.notes ? `<div class="small" style="white-space:pre-wrap">${esc(b.notes)}</div>` : ''}
     </div></div>`;
 }
@@ -863,9 +864,45 @@ function tabBookings(t) {
     ${items || '<div class="card empty">Lägg in flyg, tåg, färjor, hyrbil och aktiviteter med tider och bokningskoder. Tryck på koden för att kopiera den.</div>'}`;
 }
 
+// ---------- Tidszoner & påminnelser ----------
+const HOME_TZ = 'Europe/Stockholm';
+const TZ_SV = { 'Europe/Stockholm': 'Sverige', 'Europe/Lisbon': 'Lissabon', 'Europe/Helsinki': 'Helsingfors', 'Europe/Athens': 'Aten',
+  'Europe/Copenhagen': 'Köpenhamn', 'Europe/Rome': 'Rom', 'Europe/Prague': 'Prag', 'Europe/Warsaw': 'Warszawa', 'Europe/Vienna': 'Wien',
+  'Europe/Brussels': 'Bryssel', 'Atlantic/Canary': 'Kanarieöarna', 'Asia/Bangkok': 'Bangkok', 'America/New_York': 'New York' };
+const tzCity = (tz) => TZ_SV[tz] || tz.split('/').pop().replace(/_/g, ' ');
+
+// Tidszoner att välja mellan för en bokning: Sverige, resmålet, hotellen, några vanliga.
+function tzOptions(t, current) {
+  const opts = new Map([[HOME_TZ, 'Sverige']]);
+  [t.destination, ...t.stops.map((s) => s.place)].forEach((p) => {
+    if (p?.timezone && !opts.has(p.timezone)) opts.set(p.timezone, p.name === tzCity(p.timezone) ? p.name : `${p.name} (${tzCity(p.timezone)})`);
+  });
+  ['Europe/London', 'Europe/Lisbon', 'Europe/Paris', 'Europe/Helsinki', 'Europe/Athens', 'Europe/Istanbul', 'Atlantic/Canary', 'America/New_York', 'Asia/Bangkok']
+    .forEach((z) => { if (!opts.has(z)) opts.set(z, tzCity(z)); });
+  if (current && !opts.has(current)) opts.set(current, tzCity(current));
+  return [...opts].map(([value, label]) => ({ value, label }));
+}
+
+// Gissa var en ny bokning sker: på hemvägen (andra halvan av resan) gäller resmålets tid.
+function guessTz(t, start) {
+  const dest = t.destination?.timezone;
+  if (!dest || !start || !t.start || !t.end) return HOME_TZ;
+  const mid = addDays(t.start, Math.floor(diffDays(t.start, t.end) / 2));
+  return start.slice(0, 10) > mid ? dest : HOME_TZ;
+}
+
+const REMIND_DEFAULT = { flyg: 180, farja: 180 };
+const REMIND_OPTIONS = [0, 30, 60, 90, 120, 150, 180, 240].map((m) => ({
+  value: String(m),
+  label: m === 0 ? 'Ingen påminnelse' : m < 60 ? `${m} min före` : `${String(m / 60).replace('.', ',')} tim före`,
+}));
+const remindOf = (b) => (b.remindMinutes != null && b.remindMinutes !== '' ? Number(b.remindMinutes) : (REMIND_DEFAULT[b.type] || 0));
+const fmtRemind = (m) => (m < 60 ? `${m} min` : `${String(m / 60).replace('.', ',')} h`);
+
 function bookingForm(t, b) {
   const isNew = !b;
   b = b || { type: 'flyg', start: t.start ? `${t.start}T08:00` : '' };
+  const tz = b.tz || (isNew ? guessTz(t, b.start) : HOME_TZ);
   openForm({
     title: isNew ? 'Ny bokning' : 'Ändra bokning',
     fields: [
@@ -883,6 +920,10 @@ function bookingForm(t, b) {
         { name: 'end', label: 'Slut', type: 'datetime-local', value: b.end },
       ] },
       { type: 'row', fields: [
+        { name: 'tz', label: 'Tiderna gäller i', type: 'select', value: tz, options: tzOptions(t, tz) },
+        { name: 'remindMinutes', label: '🔔 Påminnelse före avgång', type: 'select', value: String(remindOf(b)), options: REMIND_OPTIONS },
+      ] },
+      { type: 'row', fields: [
         { name: 'provider', label: 'Bolag', value: b.provider, placeholder: 'SAS, DB, Stena…' },
         { name: 'seats', label: 'Platser', value: b.seats, placeholder: '14A–D' },
       ] },
@@ -890,12 +931,23 @@ function bookingForm(t, b) {
     ],
     onSubmit: (data) => {
       data.code = data.code.toUpperCase();
+      data.remindMinutes = Number(data.remindMinutes) || 0;
       if (isNew) t.bookings.push({ id: uid(), ...data });
       else Object.assign(b, data);
       save(); render();
     },
     onDelete: isNew ? null : () => { t.bookings = t.bookings.filter((x) => x.id !== b.id); save(); render(); },
   });
+  // Påminnelsen gäller bara flyg, färja och tåg – förval efter typ, gissa tidszon efter datum.
+  const f = $('#dialog form');
+  const syncRemind = (setDefault) => {
+    const on = ['flyg', 'farja', 'tag'].includes(f.elements.type.value);
+    f.elements.remindMinutes.closest('.field').hidden = !on;
+    if (setDefault) f.elements.remindMinutes.value = String(REMIND_DEFAULT[f.elements.type.value] || 0);
+  };
+  f.elements.type.addEventListener('change', () => syncRemind(true));
+  if (isNew) f.elements.start.addEventListener('change', () => { f.elements.tz.value = guessTz(t, f.elements.start.value); });
+  syncRemind(false);
 }
 
 function tabRoute(t) {
@@ -913,7 +965,7 @@ function tabRoute(t) {
     return `${leg}<div class="stop"><div class="card">
       <div class="spread"><strong>🏨 ${esc(s.hotel || 'Boende')}</strong>${s.code ? `<button class="code" data-act="copy" data-text="${esc(s.code)}">${esc(s.code)}</button>` : ''}</div>
       <div>${esc(s.place?.name || '')}${s.place?.region ? ` <span class="muted small">${esc(s.place.region)}</span>` : ''}</div>
-      <div class="muted small">${s.checkIn ? `In ${fmtDate(s.checkIn)}` : ''}${s.checkOut ? ` · Ut ${fmtDate(s.checkOut)}` : ''}${nights != null ? ` · ${nights} ${nights === 1 ? 'natt' : 'nätter'}` : ''}${s.checkInTime ? ` · incheckning från ${esc(s.checkInTime)}` : ''}</div>
+      <div class="muted small">${s.checkIn ? `In ${fmtDate(s.checkIn)}` : ''}${s.checkOut ? ` · Ut ${fmtDate(s.checkOut)} ${esc(s.checkOutTime || '11:00')}` : ''}${nights != null ? ` · ${nights} ${nights === 1 ? 'natt' : 'nätter'}` : ''}${s.checkInTime ? ` · incheckning från ${esc(s.checkInTime)}` : ''}</div>
       ${s.address ? `<div class="small"><a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(s.address)}" target="_blank" rel="noopener">📍 ${esc(s.address)}</a></div>` : ''}
       ${s.parking ? `<div class="small">🅿️ ${esc(s.parking)}</div>` : ''}
       ${s.notes ? `<div class="small" style="white-space:pre-wrap">${esc(s.notes)}</div>` : ''}
@@ -952,8 +1004,9 @@ function stopForm(t, s) {
       ] },
       { type: 'row', fields: [
         { name: 'checkInTime', label: 'Incheckning från (tid)', type: 'time', value: s.checkInTime },
-        { name: 'parking', label: 'Parkering', value: s.parking, placeholder: 'Garage 15 €/natt' },
+        { name: 'checkOutTime', label: 'Utcheckning senast (tid)', type: 'time', value: s.checkOutTime || '11:00' },
       ] },
+      { name: 'parking', label: 'Parkering', value: s.parking, placeholder: 'Garage 15 €/natt' },
       { name: 'address', label: 'Adress', value: s.address },
       { name: 'notes', label: 'Anteckningar', type: 'textarea', value: s.notes, placeholder: 'Frukost ingår, telefon, sen incheckning…' },
     ],
@@ -1267,4 +1320,8 @@ Sync.init();
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
+  // Notis trycktes medan appen var öppen: hoppa till rätt flik.
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    if (e.data?.type === 'open' && e.data.url) location.href = e.data.url;
+  });
 }

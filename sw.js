@@ -1,5 +1,5 @@
 // Enkel offline-cache för appens filer. Väder-API:t hämtas alltid från nätet.
-const CACHE = 'travelpartner-v2';
+const CACHE = 'travelpartner-v3';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'sync.js', 'config.js', 'vendor/supabase-2.118.0.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {
@@ -19,4 +19,32 @@ self.addEventListener('fetch', (e) => {
       .then((res) => { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); return res; })
       .catch(() => caches.match(e.request).then((r) => r || caches.match('index.html')))
   );
+});
+
+// ---------- Påminnelser (pushnotiser) ----------
+self.addEventListener('push', (e) => {
+  let msg = {};
+  try { msg = e.data ? e.data.json() : {}; } catch { msg = { title: 'Travelpartner', body: e.data ? e.data.text() : '' }; }
+  e.waitUntil(self.registration.showNotification(msg.title || 'Travelpartner', {
+    body: msg.body || '',
+    tag: msg.tag,
+    icon: 'icons/icon-192.png',
+    badge: 'icons/icon-192.png',
+    data: { url: msg.url || self.registration.scope },
+  }));
+});
+
+// Tryck på notisen: öppna appen på rätt flik (använd ett öppet fönster om det finns).
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const url = new URL(e.notification.data?.url || '', self.registration.scope).href;
+  e.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const win = wins.find((w) => w.url.startsWith(self.registration.scope));
+    if (win) {
+      await win.focus();
+      return win.navigate(url).catch(() => win.postMessage({ type: 'open', url }));
+    }
+    return self.clients.openWindow(url);
+  })());
 });

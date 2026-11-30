@@ -279,6 +279,94 @@ const Sync = (() => {
     const chosen = households.find((h) => h.id === meta.familyId) || households[0];
     if (chosen) start(chosen);
     else setStatus('off');
+    await checkPush();
+  }
+
+  // ---------- Påminnelser (pushnotiser) ----------
+  // 'on' | 'off' | 'denied' | 'unsupported' | 'needs-install'
+  let pushState = 'off';
+
+  function pushSupport() {
+    if ('serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window) return 'ok';
+    // iPhone/iPad: notiser fungerar bara när appen är tillagd på hemskärmen.
+    const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+    return ios && !standalone ? 'needs-install' : 'unsupported';
+  }
+
+  async function checkPush() {
+    const sup = pushSupport();
+    if (sup !== 'ok') { pushState = sup; return; }
+    if (Notification.permission === 'denied') { pushState = 'denied'; return; }
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      const sub = reg && await reg.pushManager.getSubscription();
+      pushState = sub && localStorage.getItem('travelpartner.push') === 'on' ? 'on' : 'off';
+    } catch { pushState = 'off'; }
+  }
+
+  function b64ToBytes(b64) {
+    const pad = '='.repeat((4 - (b64.length % 4)) % 4);
+    const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+    return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+  }
+
+  async function enablePush() {
+    const sup = pushSupport();
+    if (sup === 'needs-install') { alert('På iPhone fungerar påminnelser bara när appen ligger på hemskärmen.\n\nTryck på dela-knappen i Safari → "Lägg till på hemskärmen", öppna appen därifrån och slå på påminnelser igen.'); return; }
+    if (sup !== 'ok') { toast('Den här webbläsaren stöder inte notiser'); return; }
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') { pushState = perm === 'denied' ? 'denied' : 'off'; toast('Notiser är inte tillåtna'); return; }
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      // Samma publika nyckel som Hundappen.
+      const { data, error } = await client.functions.invoke('vapid-public-key', { method: 'GET' });
+      if (error || !data?.publicKey) throw new Error('Kunde inte hämta notisnyckeln');
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(data.publicKey) });
+    }
+    const j = sub.toJSON();
+    const { error } = await client.from('travel_push_subscriptions').upsert({
+      user_id: session.user.id, endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth,
+      user_agent: navigator.userAgent.slice(0, 200), failure_count: 0,
+    }, { onConflict: 'endpoint' });
+    if (error) throw error;
+    localStorage.setItem('travelpartner.push', 'on');
+    pushState = 'on';
+    toast('🔔 Påminnelser påslagna på den här telefonen');
+  }
+
+  async function disablePush(quiet) {
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      const sub = reg && await reg.pushManager.getSubscription();
+      if (sub) {
+        if (client && session) await client.from('travel_push_subscriptions').delete().eq('endpoint', sub.endpoint);
+        await sub.unsubscribe();
+      }
+    } catch (e) { console.warn('Kunde inte stänga av notiser', e); }
+    localStorage.removeItem('travelpartner.push');
+    pushState = pushSupport() === 'ok' ? 'off' : pushSupport();
+    if (!quiet) toast('Påminnelser avstängda');
+  }
+
+  function pushHtml() {
+    const list = `<ul class="small muted" style="margin:.3rem 0 .8rem;padding-left:1.1rem">
+      <li>✈️ Dags att checka in – 24 h före flyget</li>
+      <li>🚗 Dags att åka mot flygplatsen – 3 h före (ändras per bokning)</li>
+      <li>⛴️ Färjan går om 3 timmar (och tåg om du vill)</li>
+      <li>🏨 Utcheckning kl 11 – 2 h innan</li>
+      <li>🧳 Dags att packa – kl 18 två dagar före, med hur mycket var och en packat</li></ul>`;
+    const state = {
+      on: '<p style="margin:0 0 .5rem"><strong>✅ På</strong> för den här telefonen.</p><div class="row"><button class="btn ghost" data-sync="pushoff">Stäng av</button></div>',
+      off: '<button class="btn primary" data-sync="pushon">🔔 Slå på påminnelser</button>',
+      denied: '<div class="alert">Notiser är blockerade för appen. Tillåt dem i telefonens inställningar för webbläsaren/appen och försök igen.</div><button class="btn" data-sync="pushon">Försök igen</button>',
+      'needs-install': '<div class="alert">På iPhone måste appen ligga på hemskärmen för att kunna visa notiser: Safari → dela-knappen → "Lägg till på hemskärmen". Öppna sedan appen därifrån.</div>',
+      unsupported: '<div class="alert">Den här webbläsaren stöder inte notiser.</div>',
+    }[pushState];
+    return `<div class="card"><h2>🔔 Påminnelser</h2>
+      <p class="muted small" style="margin-top:0">Alla i hushållet som slagit på påminnelser får dem, för familjens alla resor.</p>
+      ${list}${state}</div>`;
   }
 
   // ---------- Status & UI ----------
@@ -335,7 +423,7 @@ const Sync = (() => {
           <button class="btn ghost" data-sync="logout">Logga ut</button>
         </div>`;
     }
-    return `<div class="card"><h2>🔄 Synk mellan telefoner</h2>${body}</div>`;
+    return `<div class="card"><h2>🔄 Synk mellan telefoner</h2>${body}</div>${family && session ? pushHtml() : ''}`;
   }
 
   async function onAction(act, btn) {
@@ -377,7 +465,10 @@ const Sync = (() => {
         }
         case 'otpback': otpEmail = ''; break;
         case 'sync': if (family) await pull(); else if (session) await afterLogin(); break;
+        case 'pushon': await enablePush().catch((e) => { console.error(e); toast(`Kunde inte slå på: ${e.message}`); }); break;
+        case 'pushoff': await disablePush(false); break;
         case 'logout':
+          await disablePush(true);
           await client.auth.signOut();
           session = null; households = []; stop();
           toast('Utloggad – resorna finns kvar på telefonen');
